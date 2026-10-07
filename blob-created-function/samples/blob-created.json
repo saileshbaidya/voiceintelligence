@@ -1,0 +1,23 @@
+[
+  {
+    "id": "sample-blob-created-001",
+    "eventType": "Microsoft.Storage.BlobCreated",
+    "subject": "/blobServices/default/containers/uploads/blobs/example.txt",
+    "eventTime": "2026-10-07T18:00:00Z",
+    "data": {
+      "api": "PutBlob",
+      "clientRequestId": "sample-client-request",
+      "requestId": "sample-storage-request",
+      "eTag": "0x8D0000000000000",
+      "contentType": "text/plain",
+      "contentLength": 12,
+      "blobType": "BlockBlob",
+      "url": "https://examplestorage.blob.core.windows.net/uploads/example.txt",
+      "sequencer": "00000000000000000000000000000001",
+      "storageDiagnostics": { "batchId": "sample-batch" }
+    },
+    "dataVersion": "",
+    "metadataVersion": "1",
+    "topic": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/example/providers/Microsoft.Storage/storageAccounts/examplestorage"
+  }
+]
