@@ -1,1 +1,4 @@
 azure-functions>=1.21.0,<2.0.0
+azure-storage-blob>=12.24.0,<13.0.0
+azure-identity>=1.19.0,<2.0.0
+openai>=1.68.0,<3.0.0

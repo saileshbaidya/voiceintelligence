@@ -1,9 +1,92 @@
 # Blob created handler
 
 `BlobCreated` uses an **Event Grid trigger**, with the Event Grid event schema.
-It accepts `Microsoft.Storage.BlobCreated`, validates the blob URL, and logs metadata.
-It does not download or modify blobs yet. Add processing in `function_app.py`.
+It accepts `Microsoft.Storage.BlobCreated`, downloads audio, transcribes it using Azure
+OpenAI, and classifies the transcript as `scam`, `doctor_appointment_reminder`, or
+`unknown`. Results are saved as JSON blobs in a separate container.
 The Functions Event Grid extension handles subscription validation.
+
+## Configure audio processing
+
+Create a private `audio-results` container in the **same storage account** as the
+input audio container. Configure these in your Azure Function App's **Settings >
+Environment variables > App settings**, then save and redeploy from VS Code:
+
+| Setting | Value |
+| --- | --- |
+| `AUDIO_INPUT_CONTAINER` | Your existing audio upload container name |
+| `AUDIO_RESULTS_CONTAINER` | `audio-results` (must differ from input) |
+| `AUDIO_STORAGE_ACCOUNT_URL` | `https://YOUR-STORAGE-ACCOUNT.blob.core.windows.net` |
+| `AZURE_OPENAI_ENDPOINT` | `https://sailesh-baidya-2171-resource.openai.azure.com/` |
+| `AZURE_OPENAI_API_VERSION` | `2024-02-01` for the Whisper integration |
+| `AZURE_OPENAI_TRANSCRIPTION_DEPLOYMENT` | Your deployed Whisper deployment name |
+| `AZURE_OPENAI_CLASSIFICATION_DEPLOYMENT` | Your deployed chat model name, supporting Chat Completions and JSON mode |
+
+Deployment names are the names assigned in Azure, not necessarily model names.
+The endpoint alone does not create or select model deployments. If using another
+transcription model, set an API version supported by both deployments.
+
+For authentication, enable the Function App's system-assigned managed identity and
+grant it **Storage Blob Data Contributor** on this storage account and **Cognitive
+Services OpenAI User** on the Azure OpenAI resource. Allow time for permissions to
+propagate. Local development uses `DefaultAzureCredential`, for example an `az login`
+identity with the same roles.
+
+Alternatively, set `AUDIO_STORAGE_CONNECTION_STRING` for the source storage account
+and `AZURE_OPENAI_API_KEY` for the Azure OpenAI resource in App settings. The connection
+string replaces `AUDIO_STORAGE_ACCOUNT_URL`; it is deliberately separate from
+`AzureWebJobsStorage`, which may refer to a different host storage account. Do not
+commit secrets. `local.settings.json` is only for local runs and is not published.
+
+Upload `.wav`, `.mp3`, `.m4a`, `.flac`, `.mp4`, `.mpeg`, `.mpga`, `.ogg`, or `.webm`
+audio up to 25 MB. Unsupported extensions are ignored; empty/oversized audio gets a
+JSON result with `status: skipped`. No automatic conversion or splitting is performed.
+
+Each completed result in `audio-results/<revision-hash>.json` includes:
+
+```json
+{
+  "status": "completed",
+  "source": {"container": "uploads", "blob": "message.wav", "etag": "..."},
+  "transcript": "This is a reminder of your doctor appointment tomorrow at 10 AM.",
+  "classification": {
+    "category": "doctor_appointment_reminder",
+    "reason": "The message reminds the recipient of an upcoming medical appointment."
+  }
+}
+```
+
+The source container/name/ETag determine the output name. Sequential duplicate events
+reuse completed results; simultaneous events can still make duplicate AI calls, but
+only one result is stored. Superseded blob events are skipped so old events do not
+classify newer audio. Service failures propagate for Event Grid retries. Keep the
+Event Grid subject filter scoped to the input container; results are also ignored
+by the handler to prevent loops.
+
+`unknown` covers unrelated, ambiguous, or empty transcripts. Classification assesses
+message content; it cannot verify caller identity. Transcripts are stored in the
+private results container, never deliberately logged by the handler.
+
+Run the mocked pipeline checks (no Azure calls) from this directory:
+
+Workflow logs include the Event Grid `event_id`, stage start/finish, `elapsed_ms`,
+audio size, transcript character count, classification category, and result blob
+hash. Failed stages log the exception type and re-raise for retries; exception
+bodies, transcripts, classification explanations, and credentials are not included
+in these application logs. View them in Function App Log stream or Application
+Insights traces and filter by `event_id`. A finished workflow can also mean an
+ignored event; look for `Audio processing status=completed` for a saved result.
+
+Error logs also include `http_status`, `error_code`, `service_request_id` when
+available, a troubleshooting `hint`, and `stack` entries containing file names,
+line numbers, and function names. Missing configuration logs the setting name.
+Expected blob replacements and concurrent result writes are informational events.
+The original exception still propagates for retry, so Azure's own exception
+telemetry may contain additional SDK diagnostics beyond these application logs.
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
 
 ## Run locally (PowerShell)
 
@@ -32,8 +115,10 @@ Invoke-RestMethod -Method Post `
   -Body (Get-Content samples/blob-created.json -Raw)
 ```
 
-Uploading to Azurite does not emit Azure Event Grid events; the sample POST tests
-the event handler locally.
+Uploading to Azurite does not emit Azure Event Grid events. The supplied text-file
+sample checks that non-audio events are ignored. To test real processing, POST an
+event with the actual uploaded audio URL and ETag, using configured storage and AI
+credentials. Successful transcription still calls Azure OpenAI.
 
 ## Deploy later
 

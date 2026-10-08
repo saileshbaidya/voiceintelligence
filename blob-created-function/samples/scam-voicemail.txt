@@ -1,0 +1,5 @@
+Synthetic scam voicemail for testing. Expected category: scam.
+
+This is an urgent notice from the tax enforcement department. You owe overdue taxes, and a warrant will be issued for your arrest today unless you pay immediately. Do not contact your bank or the police. Go to a store now and purchase five hundred dollars in gift cards. Call us back and read the gift card numbers and security codes to settle your debt. You must act within thirty minutes to avoid arrest.
+
+Expected indicators: threatened arrest, urgent payment demand, gift card payment and code requests, and discouraging independent verification.

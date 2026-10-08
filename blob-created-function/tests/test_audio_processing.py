@@ -1,0 +1,169 @@
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from azure.core.exceptions import ResourceModifiedError
+
+import audio_processing as pipeline
+
+
+class AudioTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict("os.environ", {
+            "AUDIO_INPUT_CONTAINER": "voicerecordings",
+            "AUDIO_RESULTS_CONTAINER": "audio-results",
+            "AZURE_OPENAI_TRANSCRIPTION_DEPLOYMENT": "speech",
+            "AZURE_OPENAI_CLASSIFICATION_DEPLOYMENT": "chat",
+        }, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.data = {"url": "https://example.blob.core.windows.net/voicerecordings/message.wav", "eTag": "rev1"}
+        self.storage = MagicMock()
+        self.storage.__enter__.return_value = self.storage
+        self.storage.url = "https://example.blob.core.windows.net/"
+        self.source, self.output = MagicMock(), MagicMock()
+        self.source.get_blob_properties.return_value = SimpleNamespace(etag='"rev1"', size=10)
+        self.source.download_blob.return_value.readall.return_value = b"audio"
+        self.output.exists.return_value = False
+        self.storage.get_blob_client.side_effect = [self.source, self.output]
+        self.client = MagicMock()
+        self.client.__enter__.return_value = self.client
+        self.client.audio.transcriptions.create.return_value = SimpleNamespace(text="Doctor appointment tomorrow.")
+        self.set_response("doctor_appointment_reminder")
+        storage_patch = patch.object(pipeline, "storage_client", return_value=self.storage)
+        client_patch = patch.object(pipeline, "openai_client", return_value=self.client)
+        self.mock_storage = storage_patch.start()
+        self.mock_client = client_patch.start()
+        self.addCleanup(storage_patch.stop)
+        self.addCleanup(client_patch.stop)
+
+    def set_response(self, category, finish="stop"):
+        self.client.chat.completions.create.return_value = SimpleNamespace(choices=[
+            SimpleNamespace(finish_reason=finish, message=SimpleNamespace(
+                content=json.dumps({"category": category, "reason": "Message content indicates this category."})
+            ))
+        ])
+
+    def result(self):
+        return json.loads(self.output.upload_blob.call_args.args[0])
+
+    def test_pipeline_stores_transcript_and_reminder(self):
+        pipeline.process_blob(self.data, "event1")
+        self.assertEqual(self.result()["classification"]["category"], "doctor_appointment_reminder")
+        self.assertEqual(self.result()["transcript"], "Doctor appointment tomorrow.")
+        self.assertEqual(self.client.audio.transcriptions.create.call_args.kwargs["model"], "speech")
+        self.assertFalse(self.output.upload_blob.call_args.kwargs["overwrite"])
+
+    def test_scam_response(self):
+        self.set_response("scam")
+        pipeline.process_blob(self.data, "event1")
+        self.assertEqual(self.result()["classification"]["category"], "scam")
+
+    def test_duplicate_avoids_ai(self):
+        self.output.exists.return_value = True
+        pipeline.process_blob(self.data, "event1")
+        self.mock_client.assert_not_called()
+        self.output.upload_blob.assert_not_called()
+
+    def test_output_and_non_audio_are_ignored(self):
+        for path in ["audio-results/result.json", "voicerecordings/message.txt", "other/message.wav"]:
+            pipeline.process_blob({"url": "https://example.blob.core.windows.net/" + path}, "event1")
+        self.mock_storage.assert_not_called()
+
+    def test_superseded_event_is_ignored(self):
+        self.data["eTag"] = "old"
+        pipeline.process_blob(self.data, "event1")
+        self.mock_client.assert_not_called()
+
+    def test_replacement_during_download_is_ignored(self):
+        self.source.download_blob.side_effect = ResourceModifiedError("changed")
+        pipeline.process_blob(self.data, "event1")
+        self.mock_client.assert_not_called()
+        self.output.upload_blob.assert_not_called()
+
+    def test_oversized_audio_is_recorded_without_ai(self):
+        self.source.get_blob_properties.return_value.size = pipeline.MAX_AUDIO_BYTES + 1
+        pipeline.process_blob(self.data, "event1")
+        self.assertEqual(self.result()["status"], "skipped")
+        self.source.download_blob.assert_not_called()
+        self.mock_client.assert_not_called()
+
+    def test_empty_transcript_is_unknown(self):
+        self.client.audio.transcriptions.create.return_value.text = " "
+        pipeline.process_blob(self.data, "event1")
+        self.assertEqual(self.result()["classification"]["category"], "unknown")
+        self.client.chat.completions.create.assert_not_called()
+
+    def test_invalid_classification_and_truncation_propagate(self):
+        for category, finish in [("legitimate", "stop"), ("scam", "length")]:
+            self.set_response(category, finish)
+            with self.assertRaises(ValueError):
+                pipeline.classify_transcript(self.client, "chat", "message")
+
+    def test_api_failure_propagates_without_result(self):
+        self.client.audio.transcriptions.create.side_effect = RuntimeError("service unavailable")
+        with self.assertRaises(RuntimeError):
+            pipeline.process_blob(self.data, "event1")
+        self.output.upload_blob.assert_not_called()
+
+    def test_wrong_storage_account_is_rejected(self):
+        self.data["url"] = "https://other.blob.core.windows.net/voicerecordings/message.wav"
+        with self.assertRaises(ValueError):
+            pipeline.process_blob(self.data, "event1")
+        self.source.download_blob.assert_not_called()
+
+    def test_progress_logs_do_not_include_transcript_or_sas(self):
+        self.data["url"] += "?sig=SECRET_TOKEN"
+        with self.assertLogs(level="INFO") as captured:
+            pipeline.process_blob(self.data, "event1")
+        logs = "\n".join(captured.output)
+        for stage in ["blob_download", "transcription", "classification", "result_upload"]:
+            self.assertIn("stage=" + stage, logs)
+        self.assertIn("category=doctor_appointment_reminder", logs)
+        self.assertIn("elapsed_ms=", logs)
+        self.assertNotIn("Doctor appointment tomorrow.", logs)
+        self.assertNotIn("SECRET_TOKEN", logs)
+
+    def test_failure_logs_stage_without_exception_body(self):
+        self.client.audio.transcriptions.create.side_effect = RuntimeError("SECRET_RESPONSE")
+        with self.assertLogs(level="ERROR") as captured:
+            with self.assertRaises(RuntimeError):
+                pipeline.process_blob(self.data, "event1")
+        logs = "\n".join(captured.output)
+        self.assertIn("stage=transcription", logs)
+        self.assertIn("error_type=RuntimeError", logs)
+        self.assertNotIn("SECRET_RESPONSE", logs)
+
+    def test_service_failure_logs_status_request_id_and_location(self):
+        error = RuntimeError("SECRET_RESPONSE")
+        error.status_code = 403
+        error.response = SimpleNamespace(headers={"x-ms-request-id": "request-123", "authorization": "SECRET_KEY"})
+        error.error_code = "AuthorizationPermissionMismatch"
+        self.source.download_blob.side_effect = error
+        with self.assertLogs(level="ERROR") as captured:
+            with self.assertRaises(RuntimeError):
+                pipeline.process_blob(self.data, "event1")
+        logs = "\n".join(captured.output)
+        for expected in ["stage=blob_download", "http_status=403", "service_request_id=request-123",
+                         "error_code=AuthorizationPermissionMismatch", "managed identity", "audio_processing.py:"]:
+            self.assertIn(expected, logs)
+        self.assertNotIn("SECRET_RESPONSE", logs)
+        self.assertNotIn("SECRET_KEY", logs)
+
+    def test_missing_setting_logs_setting_name(self):
+        with patch.dict("os.environ", {"AZURE_OPENAI_TRANSCRIPTION_DEPLOYMENT": ""}):
+            with self.assertLogs(level="ERROR") as captured:
+                with self.assertRaises(ValueError):
+                    pipeline.process_blob(self.data, "event1")
+        self.assertIn("Missing Function App setting: AZURE_OPENAI_TRANSCRIPTION_DEPLOYMENT", "\n".join(captured.output))
+
+    def test_expected_blob_replacement_is_not_logged_as_error(self):
+        self.source.download_blob.side_effect = ResourceModifiedError("changed")
+        with self.assertLogs(level="INFO") as captured:
+            pipeline.process_blob(self.data, "event1")
+        self.assertFalse(any(record.levelno >= 40 for record in captured.records))
+
+
+if __name__ == "__main__":
+    unittest.main()

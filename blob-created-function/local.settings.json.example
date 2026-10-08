@@ -2,6 +2,13 @@
   "IsEncrypted": false,
   "Values": {
     "AzureWebJobsStorage": "UseDevelopmentStorage=true",
-    "FUNCTIONS_WORKER_RUNTIME": "python"
+    "FUNCTIONS_WORKER_RUNTIME": "python",
+    "AUDIO_STORAGE_ACCOUNT_URL": "https://YOUR-STORAGE-ACCOUNT.blob.core.windows.net",
+    "AUDIO_INPUT_CONTAINER": "voicerecordings",
+    "AUDIO_RESULTS_CONTAINER": "audio-results",
+    "AZURE_OPENAI_ENDPOINT": "https://sailesh-baidya-2171-resource.openai.azure.com/",
+    "AZURE_OPENAI_API_VERSION": "2024-02-01",
+    "AZURE_OPENAI_TRANSCRIPTION_DEPLOYMENT": "saibai-whisper",
+    "AZURE_OPENAI_CLASSIFICATION_DEPLOYMENT": "chat"
   }
 }
