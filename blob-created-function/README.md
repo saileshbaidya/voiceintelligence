@@ -170,6 +170,21 @@ BlobCreated also fires when a blob is replaced. Delivery can be duplicated or ar
 out of order; make future side effects idempotent and configure dead-letter storage
 for failed deliveries when enabling the production subscription.
 
+Service operations use `retries.call_with_retry`: up to three total attempts for
+connection errors, timeouts, HTTP 408/429, and HTTP 5xx. Metadata reads, result
+lookups, downloads, transcription, classification, and result uploads each retry
+independently. SDK retries are disabled to avoid multiplying attempts. Delays use
+exponential backoff with jitter (starting at one second, capped at 30 seconds)
+and honor service retry hints within that bound. Longer requested delays and
+exhausted failures propagate for event delivery handling. Authentication,
+validation, and blob conflict/version errors are not retried by this helper.
+
+Upload retries reuse the completed result in memory and keep `overwrite=False`;
+an existing output is treated as success by the handler. A process crash before
+persisting the result can still cause AI calls to repeat on a later invocation.
+AI retries can also repeat a request whose response was lost and incur extra cost.
+These retries do not provide durable checkpoints or exactly-once API execution.
+
 References: [Event Grid trigger](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-event-grid-trigger),
 [local testing and subscriptions](https://learn.microsoft.com/en-us/azure/azure-functions/event-grid-how-tos),
 [Consumption hosting](https://learn.microsoft.com/en-us/azure/azure-functions/consumption-plan).

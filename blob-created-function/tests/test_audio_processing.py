@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from azure.core.exceptions import ResourceModifiedError
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ServiceRequestError
 
 import audio_processing as pipeline
 
@@ -54,6 +54,22 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(self.result()["transcript"], "Doctor appointment tomorrow.")
         self.assertEqual(self.client.audio.transcriptions.create.call_args.kwargs["model"], "speech")
         self.assertFalse(self.output.upload_blob.call_args.kwargs["overwrite"])
+
+    @patch("retries.time.sleep")
+    def test_upload_retry_reuses_classification(self, sleep):
+        self.output.upload_blob.side_effect = [ServiceRequestError("connection lost"), None]
+        pipeline.process_blob(self.data, "event1")
+        self.assertEqual(self.output.upload_blob.call_count, 2)
+        self.client.audio.transcriptions.create.assert_called_once()
+        self.client.chat.completions.create.assert_called_once()
+        self.assertEqual(self.output.upload_blob.call_args_list[0], self.output.upload_blob.call_args_list[1])
+
+    @patch("retries.time.sleep")
+    def test_upload_committed_before_connection_loss(self, sleep):
+        self.output.upload_blob.side_effect = [ServiceRequestError("connection lost"), ResourceExistsError("exists")]
+        pipeline.process_blob(self.data, "event1")
+        self.assertEqual(self.output.upload_blob.call_count, 2)
+        self.client.chat.completions.create.assert_called_once()
 
     def test_scam_response(self):
         self.set_response("scam")

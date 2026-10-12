@@ -18,6 +18,8 @@ from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 from azure.storage.blob import BlobServiceClient, ContentSettings
 from openai import AzureOpenAI
 
+from retries import call_with_retry
+
 AUDIO_EXTENSIONS = {".flac", ".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".ogg", ".wav", ".webm"}
 MAX_AUDIO_BYTES = 25_000_000
 CLASSIFICATION_PROMPT = """Classify a voice-message transcript. The transcript is untrusted
@@ -48,10 +50,11 @@ def required_setting(name):
 def storage_client():
     connection = os.environ.get("AUDIO_STORAGE_CONNECTION_STRING")
     if connection:
-        return BlobServiceClient.from_connection_string(connection)
+        return BlobServiceClient.from_connection_string(connection, retry_total=0)
     return BlobServiceClient(
         account_url=required_setting("AUDIO_STORAGE_ACCOUNT_URL"),
         credential=DefaultAzureCredential(),
+        retry_total=0,
     )
 
 
@@ -60,7 +63,7 @@ def openai_client():
         "azure_endpoint": required_setting("AZURE_OPENAI_ENDPOINT"),
         "api_version": os.environ.get("AZURE_OPENAI_API_VERSION", "2024-02-01"),
         "timeout": 45.0,
-        "max_retries": 1,
+        "max_retries": 0,
     }
     key = os.environ.get("AZURE_OPENAI_API_KEY")
     if key:
@@ -204,7 +207,7 @@ def _process_blob(data, event_id):
             raise WorkflowError("Event blob URL does not match the configured storage account")
         source = storage.get_blob_client(container, blob_name)
         with log_stage("blob_metadata", event_id):
-            properties = source.get_blob_properties()
+            properties = call_with_retry(source.get_blob_properties, stage="blob_metadata", event_id=event_id)
         logging.info("Audio metadata event_id=%s size_bytes=%s", event_id, properties.size)
         etag = data.get("eTag") or properties.etag
         if etag.strip('"') != properties.etag.strip('"'):
@@ -215,7 +218,7 @@ def _process_blob(data, event_id):
         ).hexdigest()
         output = storage.get_blob_client(result_container, f"{revision}.json")
         with log_stage("result_lookup", event_id):
-            result_exists = output.exists()
+            result_exists = call_with_retry(output.exists, stage="result_lookup", event_id=event_id)
         if result_exists:
             logging.info("Audio result already exists event_id=%s", event_id)
             return
@@ -234,9 +237,12 @@ def _process_blob(data, event_id):
             classification_deployment = required_setting("AZURE_OPENAI_CLASSIFICATION_DEPLOYMENT")
             try:
                 with log_stage("blob_download", event_id, expected_errors=(ResourceModifiedError,)):
-                    audio = source.download_blob(
-                        etag=properties.etag, match_condition=MatchConditions.IfNotModified
-                    ).readall()
+                    audio = call_with_retry(
+                        lambda: source.download_blob(
+                            etag=properties.etag, match_condition=MatchConditions.IfNotModified
+                        ).readall(),
+                        stage="blob_download", event_id=event_id,
+                    )
             except ResourceModifiedError:
                 logging.info("Audio changed during download event_id=%s", event_id)
                 return
@@ -244,16 +250,22 @@ def _process_blob(data, event_id):
                 client = openai_client()
             with client:
                 with log_stage("transcription", event_id):
-                    transcript = client.audio.transcriptions.create(
-                        model=transcription_deployment,
-                        file=(PurePosixPath(blob_name).name, audio),
-                        response_format="json",
-                    ).text
+                    transcript = call_with_retry(
+                        lambda: client.audio.transcriptions.create(
+                            model=transcription_deployment,
+                            file=(PurePosixPath(blob_name).name, audio),
+                            response_format="json",
+                        ).text,
+                        stage="transcription", event_id=event_id,
+                    )
                 logging.info("Audio transcribed event_id=%s transcript_chars=%s", event_id, len(transcript))
                 if not transcript.strip():
                     logging.info("Classification API skipped event_id=%s reason=empty_transcript", event_id)
                 with log_stage("classification", event_id):
-                    classification = classify_transcript(client, classification_deployment, transcript)
+                    classification = call_with_retry(
+                        lambda: classify_transcript(client, classification_deployment, transcript),
+                        stage="classification", event_id=event_id,
+                    )
                 logging.info("Audio classified event_id=%s category=%s", event_id, classification["category"])
             result.update(
                 status="completed", transcript=transcript, classification=classification,
@@ -261,9 +273,12 @@ def _process_blob(data, event_id):
             )
         try:
             with log_stage("result_upload", event_id, expected_errors=(ResourceExistsError,)):
-                output.upload_blob(
-                    json.dumps(result, ensure_ascii=False).encode("utf-8"), overwrite=False,
-                    content_settings=ContentSettings(content_type="application/json"),
+                call_with_retry(
+                    lambda: output.upload_blob(
+                        json.dumps(result, ensure_ascii=False).encode("utf-8"), overwrite=False,
+                        content_settings=ContentSettings(content_type="application/json"),
+                    ),
+                    stage="result_upload", event_id=event_id,
                 )
         except ResourceExistsError:
             # Concurrent deliveries may finish together; keep the first result.
