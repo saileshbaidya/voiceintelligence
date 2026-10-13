@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ServiceRequestError
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ServiceRequestError, HttpResponseError
 
 import audio_processing as pipeline
 
@@ -22,11 +22,14 @@ class AudioTests(unittest.TestCase):
         self.storage = MagicMock()
         self.storage.__enter__.return_value = self.storage
         self.storage.url = "https://example.blob.core.windows.net/"
-        self.source, self.output = MagicMock(), MagicMock()
+        self.source, self.output, self.lock = MagicMock(), MagicMock(), MagicMock()
         self.source.get_blob_properties.return_value = SimpleNamespace(etag='"rev1"', size=10)
         self.source.download_blob.return_value.readall.return_value = b"audio"
         self.output.exists.return_value = False
-        self.storage.get_blob_client.side_effect = [self.source, self.output]
+        self.storage.get_blob_client.side_effect = lambda container, name: (
+            self.source if container == "voicerecordings" else
+            self.lock if name.startswith("claims/") else self.output
+        )
         self.client = MagicMock()
         self.client.__enter__.return_value = self.client
         self.client.audio.transcriptions.create.return_value = SimpleNamespace(text="Doctor appointment tomorrow.")
@@ -80,6 +83,44 @@ class AudioTests(unittest.TestCase):
         self.output.exists.return_value = True
         pipeline.process_blob(self.data, "event1")
         self.mock_client.assert_not_called()
+        self.output.upload_blob.assert_not_called()
+
+    def test_competing_delivery_does_not_call_ai(self):
+        error = HttpResponseError(message="busy")
+        error.status_code = 409
+        error.error_code = "LeaseAlreadyPresent"
+        self.lock.acquire_lease.side_effect = error
+        with self.assertRaises(pipeline.ProcessingBusy):
+            pipeline.process_blob(self.data, "duplicate")
+        self.mock_client.assert_not_called()
+        self.output.upload_blob.assert_not_called()
+
+    def test_rechecks_result_after_acquiring_claim(self):
+        self.output.exists.side_effect = [False, True]
+        pipeline.process_blob(self.data, "duplicate")
+        self.mock_client.assert_not_called()
+        self.lock.acquire_lease.return_value.release.assert_called_once()
+
+    def test_failure_releases_claim_for_next_delivery(self):
+        self.client.audio.transcriptions.create.side_effect = RuntimeError("failed")
+        with self.assertRaises(RuntimeError):
+            pipeline.process_blob(self.data, "first")
+        self.lock.acquire_lease.return_value.release.assert_called_once()
+        self.client.audio.transcriptions.create.side_effect = None
+        pipeline.process_blob(self.data, "retry")
+        self.assertEqual(self.result()["status"], "completed")
+
+    def test_lease_loss_after_transcription_stops_classification(self):
+        from processing_claim import ProcessingClaimLost
+
+        def transcribe(**kwargs):
+            self.lock.acquire_lease.return_value.renew.side_effect = ServiceRequestError("lost")
+            return SimpleNamespace(text="Doctor appointment tomorrow.")
+
+        self.client.audio.transcriptions.create.side_effect = transcribe
+        with self.assertRaises(ProcessingClaimLost):
+            pipeline.process_blob(self.data, "first")
+        self.client.chat.completions.create.assert_not_called()
         self.output.upload_blob.assert_not_called()
 
     def test_output_and_non_audio_are_ignored(self):

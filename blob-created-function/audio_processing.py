@@ -19,6 +19,7 @@ from azure.storage.blob import BlobServiceClient, ContentSettings
 from openai import AzureOpenAI
 
 from retries import call_with_retry
+from processing_claim import ProcessingBusy, ProcessingClaim
 
 AUDIO_EXTENSIONS = {".flac", ".mp3", ".mp4", ".mpeg", ".mpga", ".m4a", ".ogg", ".wav", ".webm"}
 MAX_AUDIO_BYTES = 25_000_000
@@ -171,7 +172,7 @@ def log_stage(stage, event_id, expected_errors=()):
 
 
 def process_blob(data, event_id):
-    with log_stage("workflow", event_id):
+    with log_stage("workflow", event_id, expected_errors=(ProcessingBusy,)):
         _process_blob(data, event_id)
 
 
@@ -223,64 +224,72 @@ def _process_blob(data, event_id):
             logging.info("Audio result already exists event_id=%s", event_id)
             return
 
-        result = {
-            "schema_version": 1,
-            "event_id": event_id,
-            "source": {"container": container, "blob": blob_name, "etag": properties.etag},
-            "processed_at": datetime.now(timezone.utc).isoformat(),
-        }
-        if not 0 < properties.size <= MAX_AUDIO_BYTES:
-            logging.warning("Audio skipped event_id=%s reason=invalid_size size_bytes=%s", event_id, properties.size)
-            result.update(status="skipped", reason="Audio must be non-empty and at most 25 MB.")
-        else:
-            transcription_deployment = required_setting("AZURE_OPENAI_TRANSCRIPTION_DEPLOYMENT")
-            classification_deployment = required_setting("AZURE_OPENAI_CLASSIFICATION_DEPLOYMENT")
-            try:
-                with log_stage("blob_download", event_id, expected_errors=(ResourceModifiedError,)):
-                    audio = call_with_retry(
-                        lambda: source.download_blob(
-                            etag=properties.etag, match_condition=MatchConditions.IfNotModified
-                        ).readall(),
-                        stage="blob_download", event_id=event_id,
-                    )
-            except ResourceModifiedError:
-                logging.info("Audio changed during download event_id=%s", event_id)
+        lock = storage.get_blob_client(result_container, f"claims/{revision}.lock")
+        with ProcessingClaim(lock, event_id) as claim:
+            # A previous owner may have saved a result after our first lookup.
+            if call_with_retry(lambda: claim.call(output.exists),
+                               stage="result_lookup", event_id=event_id):
+                logging.info("Audio result already exists event_id=%s", event_id)
                 return
-            with log_stage("openai_client_setup", event_id):
-                client = openai_client()
-            with client:
-                with log_stage("transcription", event_id):
-                    transcript = call_with_retry(
-                        lambda: client.audio.transcriptions.create(
-                            model=transcription_deployment,
-                            file=(PurePosixPath(blob_name).name, audio),
-                            response_format="json",
-                        ).text,
-                        stage="transcription", event_id=event_id,
-                    )
-                logging.info("Audio transcribed event_id=%s transcript_chars=%s", event_id, len(transcript))
-                if not transcript.strip():
-                    logging.info("Classification API skipped event_id=%s reason=empty_transcript", event_id)
-                with log_stage("classification", event_id):
-                    classification = call_with_retry(
-                        lambda: classify_transcript(client, classification_deployment, transcript),
-                        stage="classification", event_id=event_id,
-                    )
-                logging.info("Audio classified event_id=%s category=%s", event_id, classification["category"])
-            result.update(
-                status="completed", transcript=transcript, classification=classification,
-                deployments={"transcription": transcription_deployment, "classification": classification_deployment},
-            )
-        try:
-            with log_stage("result_upload", event_id, expected_errors=(ResourceExistsError,)):
-                call_with_retry(
-                    lambda: output.upload_blob(
-                        json.dumps(result, ensure_ascii=False).encode("utf-8"), overwrite=False,
-                        content_settings=ContentSettings(content_type="application/json"),
-                    ),
-                    stage="result_upload", event_id=event_id,
+
+            result = {
+                "schema_version": 1,
+                "event_id": event_id,
+                "source": {"container": container, "blob": blob_name, "etag": properties.etag},
+                "processed_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if not 0 < properties.size <= MAX_AUDIO_BYTES:
+                logging.warning("Audio skipped event_id=%s reason=invalid_size size_bytes=%s", event_id, properties.size)
+                result.update(status="skipped", reason="Audio must be non-empty and at most 25 MB.")
+            else:
+                transcription_deployment = required_setting("AZURE_OPENAI_TRANSCRIPTION_DEPLOYMENT")
+                classification_deployment = required_setting("AZURE_OPENAI_CLASSIFICATION_DEPLOYMENT")
+                try:
+                    with log_stage("blob_download", event_id, expected_errors=(ResourceModifiedError,)):
+                        audio = call_with_retry(
+                            lambda: claim.call(lambda: source.download_blob(
+                                etag=properties.etag, match_condition=MatchConditions.IfNotModified
+                            ).readall()),
+                            stage="blob_download", event_id=event_id,
+                        )
+                except ResourceModifiedError:
+                    logging.info("Audio changed during download event_id=%s", event_id)
+                    return
+                with log_stage("openai_client_setup", event_id):
+                    client = openai_client()
+                with client:
+                    with log_stage("transcription", event_id):
+                        transcript = call_with_retry(
+                            lambda: claim.call(lambda: client.audio.transcriptions.create(
+                                model=transcription_deployment,
+                                file=(PurePosixPath(blob_name).name, audio),
+                                response_format="json",
+                            ).text),
+                            stage="transcription", event_id=event_id,
+                        )
+                    logging.info("Audio transcribed event_id=%s transcript_chars=%s", event_id, len(transcript))
+                    if not transcript.strip():
+                        logging.info("Classification API skipped event_id=%s reason=empty_transcript", event_id)
+                    with log_stage("classification", event_id):
+                        classification = call_with_retry(
+                            lambda: claim.call(lambda: classify_transcript(client, classification_deployment, transcript)),
+                            stage="classification", event_id=event_id,
+                        )
+                    logging.info("Audio classified event_id=%s category=%s", event_id, classification["category"])
+                result.update(
+                    status="completed", transcript=transcript, classification=classification,
+                    deployments={"transcription": transcription_deployment, "classification": classification_deployment},
                 )
-        except ResourceExistsError:
-            # Concurrent deliveries may finish together; keep the first result.
-            logging.info("Concurrent audio result already exists event_id=%s", event_id)
-        logging.info("Audio processing status=%s event_id=%s result=%s.json", result["status"], event_id, revision)
+            try:
+                with log_stage("result_upload", event_id, expected_errors=(ResourceExistsError,)):
+                    call_with_retry(
+                        lambda: claim.call(lambda: output.upload_blob(
+                            json.dumps(result, ensure_ascii=False).encode("utf-8"), overwrite=False,
+                            content_settings=ContentSettings(content_type="application/json"),
+                        )),
+                        stage="result_upload", event_id=event_id,
+                    )
+            except ResourceExistsError:
+                # Concurrent deliveries may finish together; keep the first result.
+                logging.info("Concurrent audio result already exists event_id=%s", event_id)
+            logging.info("Audio processing status=%s event_id=%s result=%s.json", result["status"], event_id, revision)

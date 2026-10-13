@@ -57,8 +57,23 @@ Each completed result in `audio-results/<revision-hash>.json` includes:
 ```
 
 The source container/name/ETag determine the output name. Sequential duplicate events
-reuse completed results; simultaneous events can still make duplicate AI calls, but
-only one result is stored. Superseded blob events are skipped so old events do not
+reuse completed results. Before processing, a worker leases
+`audio-results/claims/<revision-hash>.lock` and checks for a result again. Concurrent
+deliveries that find a live lease fail for delivery retry without making AI calls.
+The lease lasts 60 seconds and renews every 15 seconds while processing; it is
+also renewed before each service attempt. Normal completion and failures release
+the lease. A killed worker's lease expires within 60 seconds of its last renewal.
+Ownership uncertainty stops further service calls. Lock blobs remain in place;
+do not delete them or break live leases while workers run. No additional container
+or settings are required; the existing storage identity needs blob lease permissions
+(included in Storage Blob Data Contributor).
+
+This excludes concurrent workers while the lease is maintained. A process paused
+past lease expiry or an in-flight AI request during lease loss can still overlap a
+recovery worker: Azure OpenAI does not enforce this storage lease. It also does not
+eliminate repeated API calls after ambiguous responses or crashes before saving.
+Deploy this version to all workers before relying on exclusion; older workers do
+not honor claims. Superseded blob events are skipped so old events do not
 classify newer audio. Service failures propagate for Event Grid retries. Keep the
 Event Grid subject filter scoped to the input container; results are also ignored
 by the handler to prevent loops.
