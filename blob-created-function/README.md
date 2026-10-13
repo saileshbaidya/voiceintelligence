@@ -75,8 +75,15 @@ deliveries that find a live lease fail for delivery retry without making AI call
 The lease lasts 60 seconds and renews every 15 seconds while processing; it is
 also renewed before each service attempt. Normal completion and failures release
 the lease. A killed worker's lease expires within 60 seconds of its last renewal.
-Ownership uncertainty stops further service calls. Lock blobs remain in place;
-do not delete them or break live leases while workers run. No additional container
+Ownership uncertainty stops further service calls.
+Transient renewal errors retry with bounded backoff while the last confirmed lease
+has enough time remaining. A monotonic deadline starts at the beginning of each
+successful acquisition/renewal request, reserves a 10-second safety margin, and
+requires another 15 seconds for request timeouts before starting any renewal attempt.
+Foreground calls wait for background renewal recovery and proceed only after a
+successful renewal. Ownership conflicts, permanent errors, exhausted time budgets,
+and renewal responses arriving after the safety deadline permanently stop that worker.
+Lock blobs remain in place; do not delete them or break live leases while workers run. No additional container
 or settings are required; the existing storage identity needs blob lease permissions
 (included in Storage Blob Data Contributor).
 

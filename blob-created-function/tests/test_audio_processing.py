@@ -114,7 +114,9 @@ class AudioTests(unittest.TestCase):
         from processing_claim import ProcessingClaimLost
 
         def transcribe(**kwargs):
-            self.lock.acquire_lease.return_value.renew.side_effect = ServiceRequestError("lost")
+            error = HttpResponseError(message="lease lost")
+            error.status_code = 409
+            self.lock.acquire_lease.return_value.renew.side_effect = error
             return SimpleNamespace(text="Doctor appointment tomorrow.")
 
         self.client.audio.transcriptions.create.side_effect = transcribe
@@ -122,6 +124,21 @@ class AudioTests(unittest.TestCase):
             pipeline.process_blob(self.data, "first")
         self.client.chat.completions.create.assert_not_called()
         self.output.upload_blob.assert_not_called()
+
+    @patch("processing_claim.time.sleep")
+    def test_transient_lease_failure_after_transcription_preserves_progress(self, sleep):
+        def transcribe(**kwargs):
+            self.lock.acquire_lease.return_value.renew.side_effect = [
+                ServiceRequestError("temporary"), None, None,
+            ]
+            return SimpleNamespace(text="Doctor appointment tomorrow.")
+
+        self.client.audio.transcriptions.create.side_effect = transcribe
+        pipeline.process_blob(self.data, "event1")
+        self.assertEqual(self.result()["status"], "completed")
+        self.client.audio.transcriptions.create.assert_called_once()
+        self.client.chat.completions.create.assert_called_once()
+        sleep.assert_called_once_with(1.0)
 
     def test_output_and_non_audio_are_ignored(self):
         for path in ["audio-results/result.json", "voicerecordings/message.txt", "other/message.wav"]:
