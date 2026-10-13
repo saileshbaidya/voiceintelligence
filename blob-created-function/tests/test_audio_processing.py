@@ -152,6 +152,38 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(self.result()["classification"]["category"], "unknown")
         self.client.chat.completions.create.assert_not_called()
 
+    def test_transcript_at_byte_limit_is_classified_with_output_limit(self):
+        transcript = "a" * pipeline.MAX_TRANSCRIPT_BYTES
+        result = pipeline.classify_transcript(self.client, "chat", transcript)
+        self.assertEqual(result["category"], "doctor_appointment_reminder")
+        request = self.client.chat.completions.create.call_args.kwargs
+        self.assertEqual(request["max_tokens"], pipeline.MAX_CLASSIFICATION_TOKENS)
+        self.assertEqual(json.loads(request["messages"][1]["content"])["transcript"], transcript)
+
+    def test_long_transcripts_are_saved_as_skipped_without_chat_call(self):
+        for transcript in ["a" * (pipeline.MAX_TRANSCRIPT_BYTES + 1),
+                           "界" * (pipeline.MAX_TRANSCRIPT_BYTES // 3 + 1),
+                           "\x00" * 3_000]:
+            with self.subTest(transcript_bytes=len(transcript.encode("utf-8"))):
+                self.client.audio.transcriptions.create.return_value.text = transcript
+                pipeline.process_blob(self.data, "event1")
+                result = self.result()
+                self.assertEqual(result["status"], "skipped")
+                self.assertEqual(result["transcript_bytes"], len(transcript.encode("utf-8")))
+                self.assertNotIn("transcript", result)
+                self.assertNotIn("classification", result)
+                self.client.chat.completions.create.assert_not_called()
+
+    def test_reason_length_limit(self):
+        message = self.client.chat.completions.create.return_value.choices[0].message
+        for length in [pipeline.MAX_REASON_CHARS, pipeline.MAX_REASON_CHARS + 1]:
+            message.content = json.dumps({"category": "unknown", "reason": "a" * length})
+            if length == pipeline.MAX_REASON_CHARS:
+                self.assertEqual(len(pipeline.classify_transcript(self.client, "chat", "message")["reason"]), length)
+            else:
+                with self.assertRaises(pipeline.WorkflowError):
+                    pipeline.classify_transcript(self.client, "chat", "message")
+
     def test_invalid_classification_and_truncation_propagate(self):
         for category, finish in [("legitimate", "stop"), ("scam", "length")]:
             self.set_response(category, finish)

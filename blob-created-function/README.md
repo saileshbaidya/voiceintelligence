@@ -42,6 +42,18 @@ Upload `.wav`, `.mp3`, `.m4a`, `.flac`, `.mp4`, `.mpeg`, `.mpga`, `.ogg`, or `.w
 audio up to 25 MB. Unsupported extensions are ignored; empty/oversized audio gets a
 JSON result with `status: skipped`. No automatic conversion or splitting is performed.
 
+Classification accepts at most 12,000 UTF-8 bytes of transcript, including whitespace.
+The serialized user JSON is also limited to 12,032 UTF-8 bytes to bound escaping.
+Use a non-reasoning chat deployment supporting `max_tokens`, JSON mode, and at least
+a 16,384-token context window. This conservative byte budget leaves room for the
+prompt, message framing, JSON escaping, and output without a model-specific tokenizer.
+Longer transcripts produce a durable `status: skipped` result with the observed
+`transcript_bytes` and `max_transcript_bytes`; no chat request is made and the full
+transcript is not saved. The transcript is not truncated, since omitted speech could
+change the category. Transcription still runs to determine the transcript length.
+Classification output is capped at 256 tokens, and reasons at 400 characters.
+Incomplete output or an oversized reason is rejected rather than saved as completed.
+
 Each completed result in `audio-results/<revision-hash>.json` includes:
 
 ```json
